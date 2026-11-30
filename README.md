@@ -4,7 +4,7 @@ Collection de widgets personnalisés pour [Grist](https://grist.numerique.gouv.f
 
 ---
 
-## 📦 Catalogue des widgets
+## Catalogue des widgets
 
 | Widget                                                      | Description                                                           | Accès Grist       | URL d'intégration (GitHub Pages)                                         |
 | ----------------------------------------------------------- | --------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------ |
@@ -14,7 +14,7 @@ Collection de widgets personnalisés pour [Grist](https://grist.numerique.gouv.f
 
 ---
 
-## 🛠️ Architecture & Développement
+## Architecture & Développement
 
 Chaque widget est **totalement autonome** avec son propre environnement de build et de dépendances. Seules les configurations de qualité de code ([`eslint.config.js`](./eslint.config.js) et [`.prettierrc`](./.prettierrc)) sont partagées à la racine du dépôt :
 
@@ -55,7 +55,7 @@ npm run build
 
 ---
 
-## 🔄 Cycle de développement & déploiement
+## Cycle de développement & déploiement
 
 ```mermaid
 flowchart TD
@@ -86,7 +86,7 @@ flowchart TD
 
 ---
 
-## 🚀 Utilisation dans Grist
+## Utilisation dans Grist
 
 1. Dans votre document Grist, ajoutez une vue : **Ajouter un widget → Personnalisé (Custom)**.
 2. Dans le panneau de configuration à droite, sélectionnez **Custom URL**.
@@ -95,7 +95,7 @@ flowchart TD
 
 ---
 
-## 🏷️ Versionnement & Releases
+## Versionnement & Releases
 
 Chaque widget possède son propre cycle de version (SemVer) :
 
