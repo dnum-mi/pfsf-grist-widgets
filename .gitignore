@@ -8,6 +8,7 @@ node_modules/
 dist/
 build/
 out/
+dev/
 
 # Operating System Files
 .DS_Store

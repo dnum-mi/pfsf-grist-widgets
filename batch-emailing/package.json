@@ -17,7 +17,7 @@
     "widgetId": "@pfsf/widget-batch-emailing",
     "version": "1.1.0",
     "published": true,
-    "accessLevel": "read table",
+    "accessLevel": "full",
     "renderAfterReady": true,
     "description": "Widget de composition et d'envoi groupé d'emails avec gestion CCI"
   },

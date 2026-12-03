@@ -18,7 +18,8 @@ grist.ready({
       optional: true
     }
   ],
-  requiredAccess: 'read table'
+  requiredAccess: 'full',
+  allowSelectBy: true
 });
 
 // Language translations
@@ -28,7 +29,7 @@ const translations = {
     subtitle: 'Configure and send batch emails to multiple recipients',
     recipientsLabel: 'Recipients',
     recipientsWarning:
-      "💡 Filters must be applied on this widget's view to affect the recipient list. Please verify that the recipient count matches your expected results.",
+      '💡 Source view filters are automatically applied to the recipient list.',
     recipientsSelected: 'recipients selected',
     removedRecipientsTitle: 'Removed Recipients',
     subjectLabel: 'Email Subject',
@@ -60,7 +61,7 @@ const translations = {
     subtitle: 'Configurez et envoyez des emails à plusieurs destinataires',
     recipientsLabel: 'Destinataires',
     recipientsWarning:
-      '💡 Les filtres doivent être appliqués sur la vue de ce widget pour affecter la liste des destinataires. Veuillez vérifier que le nombre de destinataires correspond à vos résultats attendus.',
+      '💡 Les filtres de la vue source sont automatiquement appliqués à la liste des destinataires.',
     recipientsSelected: 'destinataires sélectionnés',
     removedRecipientsTitle: 'Destinataires supprimés',
     subjectLabel: "Objet de l'email",
@@ -203,8 +204,10 @@ let emailList = [];
 const removedEmails = new Set();
 const manuallyAddedEmails = new Set();
 let mappedColumns = null;
-let allRecords = [];
+let rawRecords = [];
 let _currentMappings = {};
+let lastSyncFingerprint = '';
+let isSyncing = false;
 
 // DOM Elements
 let recipientsList,
@@ -218,18 +221,201 @@ let recipientsList,
   sendEmailBtn,
   statusMessage;
 
-loadLanguagePreference();
+// Convert Grist bulk table { col: [...] } to array of row objects
+function toRecords(bulk) {
+  if (!bulk || !bulk.id) return [];
+  const fields = Object.keys(bulk);
+  return bulk.id.map((_, i) => Object.fromEntries(fields.map((f) => [f, bulk[f][i]])));
+}
 
-// Handle record updates from Grist
-grist.onRecords(function (records, mappings) {
-  allRecords = records || [];
-  _currentMappings = mappings || {};
-  mappedColumns = allRecords.length > 0 ? grist.mapColumnNames(allRecords[0]) : null;
+// Check if a cell value matches a Grist filter rule
+function matchesFilter(cellVal, filterRule) {
+  // Check excluded
+  if (filterRule.excluded && Array.isArray(filterRule.excluded)) {
+    if (Array.isArray(cellVal)) {
+      const items = cellVal.filter((x) => x !== 'L');
+      if (items.length > 0) {
+        if (items.every((item) => filterRule.excluded.includes(item))) return false;
+      } else {
+        if (filterRule.excluded.includes('') || filterRule.excluded.includes(null)) return false;
+      }
+    } else {
+      const isExcluded =
+        filterRule.excluded.includes(cellVal) ||
+        (cellVal === null && filterRule.excluded.includes('')) ||
+        (cellVal === '' && filterRule.excluded.includes(null));
+      if (isExcluded) return false;
+    }
+  }
+
+  // Check included
+  if (filterRule.included && Array.isArray(filterRule.included)) {
+    if (Array.isArray(cellVal)) {
+      const items = cellVal.filter((x) => x !== 'L');
+      if (items.length > 0) {
+        if (!items.some((item) => filterRule.included.includes(item))) return false;
+      } else {
+        if (!filterRule.included.includes('') && !filterRule.included.includes(null)) return false;
+      }
+    } else {
+      const isIncluded =
+        filterRule.included.includes(cellVal) ||
+        (cellVal === null && filterRule.included.includes('')) ||
+        (cellVal === '' && filterRule.included.includes(null));
+      if (!isIncluded) return false;
+    }
+  }
+
+  // Check numeric / date range min / max
+  if (
+    typeof filterRule.min === 'number' &&
+    cellVal !== null &&
+    cellVal !== '' &&
+    cellVal !== undefined
+  ) {
+    if (Number(cellVal) < filterRule.min) return false;
+  }
+  if (
+    typeof filterRule.max === 'number' &&
+    cellVal !== null &&
+    cellVal !== '' &&
+    cellVal !== undefined
+  ) {
+    if (Number(cellVal) > filterRule.max) return false;
+  }
+
+  return true;
+}
+
+// Follow linked section refs up the chain
+function getLinkedSectionRefs(sections, startSectionRef) {
+  const refs = [];
+  let currentRef = startSectionRef;
+  const visited = new Set();
+  while (currentRef && !visited.has(currentRef)) {
+    visited.add(currentRef);
+    refs.push(currentRef);
+    const sec = sections.find((s) => s.id === currentRef);
+    if (sec && sec.linkSrcSectionRef && sec.linkSrcSectionRef !== currentRef) {
+      currentRef = sec.linkSrcSectionRef;
+    } else {
+      break;
+    }
+  }
+  return refs;
+}
+
+// Find widget's own section in _grist_Views_section
+function findWidgetSection(sections, tableId, tables) {
+  const currentTable = tables.find((t) => t.tableId === tableId);
+  const currentTableRef = currentTable ? currentTable.id : null;
+  const customSections = sections.filter(
+    (s) => s.parentKey === 'custom' && (!currentTableRef || s.tableRef === currentTableRef)
+  );
+
+  if (customSections.length === 0) return null;
+  if (customSections.length === 1) return customSections[0];
+
+  const origin = window.location.origin;
+
+  // 1. Try matching by URL origin or widgetId
+  for (const s of customSections) {
+    try {
+      const opt = typeof s.options === 'string' ? JSON.parse(s.options || '{}') : s.options;
+      const cv = typeof opt.customView === 'string' ? JSON.parse(opt.customView) : opt.customView;
+      if (cv && cv.url && cv.url.startsWith(origin)) {
+        return s;
+      }
+      if (
+        (cv && cv.widgetId === '@pfsf/widget-batch-emailing') ||
+        cv?.widgetDef?.widgetId === '@pfsf/widget-batch-emailing'
+      ) {
+        return s;
+      }
+    } catch (_) {}
+  }
+
+  // 2. Try matching by columnsMapping containing 'emails'
+  for (const s of customSections) {
+    try {
+      const opt = typeof s.options === 'string' ? JSON.parse(s.options || '{}') : s.options;
+      const cv = typeof opt.customView === 'string' ? JSON.parse(opt.customView) : opt.customView;
+      if (cv && cv.columnsMapping && 'emails' in cv.columnsMapping) {
+        return s;
+      }
+    } catch (_) {}
+  }
+
+  return customSections[0];
+}
+
+// Resolve filtered records based on linked source view's active filters
+async function resolveFilteredRecords(records) {
+  if (!records || records.length === 0) return records || [];
+  try {
+    const tableId = await grist.getSelectedTableId();
+    const [rawTables, rawSections, rawCols, rawFilters] = await Promise.all([
+      grist.docApi.fetchTable('_grist_Tables'),
+      grist.docApi.fetchTable('_grist_Views_section'),
+      grist.docApi.fetchTable('_grist_Tables_column'),
+      grist.docApi.fetchTable('_grist_Filters')
+    ]);
+
+    const tables = toRecords(rawTables);
+    const sections = toRecords(rawSections);
+    const columns = toRecords(rawCols);
+    const filters = toRecords(rawFilters);
+
+    const mySection = findWidgetSection(sections, tableId, tables);
+    const linkSrcSectionRef = mySection ? mySection.linkSrcSectionRef : 0;
+
+    // If source is "base complète" (not linked to another view), return all records
+    if (!linkSrcSectionRef) {
+      return records;
+    }
+
+    const linkedRefs = getLinkedSectionRefs(sections, linkSrcSectionRef);
+    const srcFilters = filters.filter((f) => linkedRefs.includes(f.viewSectionRef) && f.filter);
+
+    if (srcFilters.length === 0) {
+      return records;
+    }
+
+    const colMap = new Map();
+    columns.forEach((c) => colMap.set(c.id, c.colId));
+
+    return records.filter((rec) => {
+      for (const f of srcFilters) {
+        const colId = colMap.get(f.colRef);
+        if (!colId) continue;
+        try {
+          const rule = typeof f.filter === 'string' ? JSON.parse(f.filter) : f.filter;
+          if (!matchesFilter(rec[colId], rule)) return false;
+        } catch (_) {}
+      }
+      return true;
+    });
+  } catch (err) {
+    console.warn('Error resolving source view filters:', err);
+    return records;
+  }
+}
+
+// Apply filtered records to the widget UI
+function applyFilteredRecords(filteredRecords) {
+  if (!rawRecords || rawRecords.length === 0) {
+    emailList = [...manuallyAddedEmails];
+    updateRecipientsDisplay();
+    updateRemovedEmailsDisplay();
+    return;
+  }
+
+  mappedColumns = grist.mapColumnNames(rawRecords[0]);
 
   if (mappedColumns) {
     const tableEmails = [
       ...new Set(
-        allRecords
+        filteredRecords
           .map((record) => grist.mapColumnNames(record).emails)
           .filter((email) => email && email.trim() !== '')
           .flatMap((email) =>
@@ -249,10 +435,81 @@ grist.onRecords(function (records, mappings) {
 
     updateRecipientsDisplay();
     updateRemovedEmailsDisplay();
+
+    // Template extraction from first row if content mapped
+    if (filteredRecords.length > 0) {
+      const firstRowMapped = grist.mapColumnNames(filteredRecords[0]);
+      if (firstRowMapped && firstRowMapped.content) {
+        const { subject, content } = _parseContentAndSubject(firstRowMapped.content);
+        if (subject && subjectInput && !subjectInput.value) {
+          subjectInput.value = subject;
+        }
+        if (content && emailContent && !emailContent.value) {
+          emailContent.value = content;
+        }
+      }
+    }
   } else {
     showError(t('configError'));
   }
+}
+
+// Synchronize data and apply filters
+async function syncData() {
+  if (isSyncing) return;
+  isSyncing = true;
+  try {
+    const filtered = await resolveFilteredRecords(rawRecords);
+    applyFilteredRecords(filtered);
+  } catch (err) {
+    console.error('Error syncing records:', err);
+  } finally {
+    isSyncing = false;
+  }
+}
+
+// Lightweight check to detect filter or linking changes
+async function checkAndSync() {
+  if (isSyncing || !rawRecords || rawRecords.length === 0) return;
+  try {
+    const [rawFilters, rawSections] = await Promise.all([
+      grist.docApi.fetchTable('_grist_Filters'),
+      grist.docApi.fetchTable('_grist_Views_section')
+    ]);
+    const fingerprint =
+      JSON.stringify(rawFilters) + '|' + JSON.stringify(rawSections.linkSrcSectionRef || '');
+    if (fingerprint !== lastSyncFingerprint) {
+      lastSyncFingerprint = fingerprint;
+      await syncData();
+    }
+  } catch (_) {}
+}
+
+// Handle record updates from Grist
+grist.onRecords(function (records, mappings) {
+  rawRecords = records || [];
+  _currentMappings = mappings || {};
+  syncData();
 });
+
+// React to option changes (such as SELECT BY or creator panel changes)
+grist.onOptions(function () {
+  checkAndSync();
+});
+
+// React to cursor movement in the source table
+grist.onRecord(function () {
+  checkAndSync();
+});
+
+// React when window regains focus or visibility
+window.addEventListener('focus', checkAndSync);
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden) checkAndSync();
+});
+
+// Periodic lightweight check (every 500ms)
+setInterval(checkAndSync, 500);
 
 // Parse content to extract subject and content
 function _parseContentAndSubject(rawContent) {
